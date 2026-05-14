@@ -1,0 +1,23 @@
+{
+  "connector.class": "io.confluent.connect.hdfs.HdfsSinkConnector",
+  "tasks.max": "2",
+  "topics": "OrderCompletion",
+  "hdfs.url": "hdfs://namenode:9000",
+  "hadoop.conf.dir": "/etc/hadoop/conf",
+  "storage.class": "io.confluent.connect.hdfs.storage.HdfsStorage",
+  "format.class": "io.confluent.connect.hdfs.json.JsonFormat",
+  "topics.dir": "/user/hive/warehouse",
+  "logs.dir": "/tmp/hive/connect-logs",
+  "flush.size": "1000",
+  "rotate.interval.ms": "600000",
+  "rotate.schedule.interval.ms": "3600000",
+  "partitioner.class": "io.confluent.connect.storage.partitioner.DefaultPartitioner",
+  "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false",
+  "locale": "en_US",
+  "timezone": "UTC",
+  "errors.tolerance": "all",
+  "errors.log.enable": "true",
+  "errors.log.include.messages": "true"
+}

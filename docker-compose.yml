@@ -1,0 +1,276 @@
+# =============================================================================
+#  Hadoop + Hive Cluster
+#  Services : 1 NameNode · 2 DataNodes · Hive Metastore · HiveServer2
+#  Metastore: PostgreSQL 14
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Networks
+# ---------------------------------------------------------------------------
+networks:
+  hadoop-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 192.168.100.0/24
+
+# ---------------------------------------------------------------------------
+# Named Volumes
+# ---------------------------------------------------------------------------
+volumes:
+  namenode_data:
+  datanode1_data:
+  datanode2_data:
+  postgres_data:
+  hadoop_logs:
+  kafka_connect_data:
+
+# ---------------------------------------------------------------------------
+# Services
+# ---------------------------------------------------------------------------
+services:
+
+  # ── NameNode ──────────────────────────────────────────────────────────────
+  namenode:
+    image:          bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    hostname:       namenode
+    restart:        unless-stopped
+    networks:
+      - hadoop-net
+    ports:
+      - "9870:9870"   # NameNode Web UI
+      - "9000:9000"   # HDFS RPC
+    volumes:
+      - namenode_data:/hadoop/dfs/name
+      - hadoop_logs:/opt/hadoop-3.2.1/logs
+      - ./scripts/namenode-entrypoint.sh:/entrypoint-custom.sh:ro
+    env_file:
+      - hadoop.env
+    environment:
+      CLUSTER_NAME:                    hadoop-hive-cluster
+      HDFS_CONF_dfs_namenode_name_dir: file:///hadoop/dfs/name
+    healthcheck:
+      test: ["CMD-SHELL", "hdfs dfsadmin -safemode get 2>/dev/null | grep -q 'Safe mode is OFF'"]
+      interval:     20s
+      timeout:      15s
+      retries:      15
+      start_period: 90s
+
+  # ── DataNode 1 ────────────────────────────────────────────────────────────
+  datanode1:
+    image:          bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode1
+    hostname:       datanode1
+    restart:        unless-stopped
+    networks:
+      - hadoop-net
+    ports:
+      - "9864:9864"   # DataNode 1 Web UI
+    volumes:
+      - datanode1_data:/hadoop/dfs/data
+    env_file:
+      - hadoop.env
+    environment:
+      SERVICE_PRECONDITION:            namenode:9870
+      HDFS_CONF_dfs_datanode_data_dir: file:///hadoop/dfs/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf 'http://localhost:9864/jmx?qry=Hadoop:service=DataNode,name=DataNodeInfo' || exit 1"]
+      interval:     30s
+      timeout:      15s
+      retries:      8
+      start_period: 45s
+
+  # ── DataNode 2 ────────────────────────────────────────────────────────────
+  datanode2:
+    image:          bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode2
+    hostname:       datanode2
+    restart:        unless-stopped
+    networks:
+      - hadoop-net
+    ports:
+      - "9865:9864"   # DataNode 2 Web UI (host 9865 → container 9864)
+    volumes:
+      - datanode2_data:/hadoop/dfs/data
+    env_file:
+      - hadoop.env
+    environment:
+      SERVICE_PRECONDITION:            namenode:9870
+      HDFS_CONF_dfs_datanode_data_dir: file:///hadoop/dfs/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf 'http://localhost:9864/jmx?qry=Hadoop:service=DataNode,name=DataNodeInfo' || exit 1"]
+      interval:     30s
+      timeout:      15s
+      retries:      8
+      start_period: 45s
+
+  # ── HDFS Init (one-shot) ──────────────────────────────────────────────────
+  hdfs-init:
+    image:          bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: hdfs-init
+    hostname:       hdfs-init
+    restart:        "no"
+    networks:
+      - hadoop-net
+    volumes:
+      - ./scripts/hdfs-init.sh:/hdfs-init.sh:ro
+    env_file:
+      - hadoop.env
+    environment:
+      CLUSTER_NAME: hadoop-hive-cluster
+    entrypoint: ["/bin/bash", "/hdfs-init.sh"]
+    depends_on:
+      datanode1:
+        condition: service_healthy
+      datanode2:
+        condition: service_healthy
+
+  # ── PostgreSQL (Hive Metastore DB) ────────────────────────────────────────
+  hive-metastore-postgresql:
+    image:          postgres:14-alpine
+    container_name: hive-metastore-postgresql
+    hostname:       hive-metastore-postgresql
+    restart:        unless-stopped
+    networks:
+      - hadoop-net
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB:               metastore
+      POSTGRES_USER:             hive
+      POSTGRES_PASSWORD:         hive
+      # Force md5 auth — the JDBC driver bundled with bde2020/hive does not
+      # support SCRAM-SHA-256 (auth type 10), which is the PostgreSQL 14
+      # default. Without this the schematool init fails immediately.
+      POSTGRES_HOST_AUTH_METHOD: md5
+      POSTGRES_INITDB_ARGS:      "--auth-host=md5 --auth-local=md5"
+    healthcheck:
+      test:         ["CMD-SHELL", "pg_isready -U hive -d metastore"]
+      interval:     15s
+      timeout:      10s
+      retries:      5
+      start_period: 20s
+
+  # ── Hive Metastore ────────────────────────────────────────────────────────
+  hive-metastore:
+    image:          bde2020/hive:2.3.2-postgresql-metastore
+    container_name: hive-metastore
+    hostname:       hive-metastore
+    restart:        unless-stopped
+    networks:
+      - hadoop-net
+    ports:
+      - "9083:9083"   # Thrift Metastore
+    volumes:
+      - ./conf/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./scripts/metastore-entrypoint.sh:/metastore-entrypoint.sh:ro
+    env_file:
+      - hadoop.env
+    environment:
+      SERVICE_PRECONDITION: "namenode:9870 hive-metastore-postgresql:5432"
+    command: ["/bin/bash", "/metastore-entrypoint.sh"]
+    depends_on:
+      hive-metastore-postgresql:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
+      hdfs-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:         ["CMD-SHELL", "nc -z localhost 9083 || exit 1"]
+      interval:     30s
+      timeout:      15s
+      retries:      10
+      start_period: 90s
+
+  # ── HiveServer2 ───────────────────────────────────────────────────────────
+  hiveserver2:
+    image:          bde2020/hive:2.3.2-postgresql-metastore
+    container_name: hiveserver2
+    hostname:       hiveserver2
+    restart:        unless-stopped
+    networks:
+      - hadoop-net
+    ports:
+      - "10000:10000"   # JDBC / Thrift
+      - "10002:10002"   # HiveServer2 Web UI
+    volumes:
+      - ./conf/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./scripts/hiveserver2-entrypoint.sh:/hiveserver2-entrypoint.sh:ro
+    env_file:
+      - hadoop.env
+    environment:
+      SERVICE_PRECONDITION: "hive-metastore:9083"
+    command: ["/bin/bash", "/hiveserver2-entrypoint.sh"]
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "beeline -u 'jdbc:hive2://localhost:10000' -e 'SHOW DATABASES;' --silent=true 2>&1 | grep -q 'default' || exit 1"]
+      interval:     45s
+      timeout:      30s
+      retries:      8
+      start_period: 120s
+
+  # ── Kafka Connect ─────────────────────────────────────────────────────────
+  kafka-connect:
+    image:          confluentinc/cp-kafka-connect:7.4.0
+    container_name: kafka-connect
+    hostname:       kafka-connect
+    restart:        unless-stopped
+    networks:
+      - hadoop-net
+    ports:
+      - "8083:8083"
+    extra_hosts:
+      - "TK-CVM-KF-001:192.168.253.116"
+      - "TK-CVM-KF-002:192.168.253.117"
+      - "TK-CVM-KF-003:192.168.253.118"
+    volumes:
+      - ./connectors:/connectors
+      - kafka_connect_data:/data
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS:                 "TK-CVM-KF-001:9092"
+      CONNECT_REST_PORT:                         8083
+      CONNECT_GROUP_ID:                          "connect-cluster"
+      CONNECT_CONFIG_STORAGE_TOPIC:              "_connect-configs"
+      CONNECT_OFFSET_STORAGE_TOPIC:              "_connect-offsets"
+      CONNECT_STATUS_STORAGE_TOPIC:              "_connect-status"
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_KEY_CONVERTER:                     "org.apache.kafka.connect.storage.StringConverter"
+      CONNECT_VALUE_CONVERTER:                   "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE:    "false"
+      CONNECT_INTERNAL_KEY_CONVERTER:            "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_INTERNAL_VALUE_CONVERTER:          "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_REST_ADVERTISED_HOST_NAME:         kafka-connect
+      CONNECT_PLUGIN_PATH:                       "/usr/share/java,/usr/share/confluent-hub-components"
+      CONNECT_LOG4J_ROOT_LOGLEVEL:               "INFO"
+      CONNECT_LOG4J_LOGGERS:                     "org.apache.kafka.connect.runtime.rest=WARN,org.reflections=ERROR"
+    command:
+      - bash
+      - -c
+      - |
+        confluent-hub install --no-prompt confluentinc/kafka-connect-hdfs:latest
+        /etc/confluent/docker/run
+    depends_on:
+      namenode:
+        condition: service_healthy
+      hive-metastore:
+        condition: service_healthy
+      hiveserver2:
+        condition: service_healthy
+    healthcheck:
+      test:         ["CMD-SHELL", "curl -f http://localhost:8083/connectors || exit 1"]
+      interval:     30s
+      timeout:      10s
+      retries:      10
+      start_period: 180s
